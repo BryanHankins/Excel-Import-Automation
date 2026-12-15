@@ -23,7 +23,8 @@ from pydantic import ValidationError
 from starlette.formparsers import MultiPartParser
 from starlette.middleware.sessions import SessionMiddleware
 
-from .crypto import Cipher, hash_password, verify_password
+from . import config
+from .crypto import ConfigError, hash_password, verify_password
 from . import extract
 from .extract import ExtractionError, extract_fields
 from .forms import FIELD_TYPES, FieldDef, FormTemplate, make_key, normalize, validate
@@ -77,8 +78,7 @@ class BadRequest(Exception):
 
 def create_app(db: Database | None = None, extractor=extract_fields, workers: int | None = None) -> FastAPI:
     if db is None:
-        db_path = os.environ.get("DRUGTEST_DB", "drugtest.db")
-        db = Database(db_path, Cipher.from_env(), os.environ.get("DRUGTEST_UPLOADS"))
+        db = config.open_database()
     secure_cookies = os.environ.get("DRUGTEST_INSECURE_COOKIES") != "1"
 
     pool = DaemonPool(workers or extract.PARALLEL)
@@ -706,13 +706,30 @@ def image_format(data: bytes) -> str | None:
         return None
 
 
-def main():
+def main(argv=None) -> int:
+    import argparse
+    import threading
+    import webbrowser
+
     import uvicorn
 
+    parser = argparse.ArgumentParser(prog="python -m drugtest_import web")
+    parser.add_argument("--open", action="store_true", help="open the app in the browser once it's running")
+    args = parser.parse_args(argv)
     host = os.environ.get("DRUGTEST_HOST", "127.0.0.1")
     port = int(os.environ.get("DRUGTEST_PORT", "8000"))
-    uvicorn.run(create_app(), host=host, port=port, proxy_headers=True)
+    try:
+        app = create_app()
+    except ConfigError as e:
+        print(f"Can't start: {e}")
+        return 1
+    url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}"
+    print(f"Form Import is running at {url}  (press Ctrl+C to stop)")
+    if args.open:
+        threading.Timer(1.5, webbrowser.open, [url]).start()
+    uvicorn.run(app, host=host, port=port, proxy_headers=True, log_level="warning")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

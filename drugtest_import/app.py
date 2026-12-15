@@ -7,14 +7,14 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageOps, ImageTk
 
-from .crypto import Cipher, ConfigError
+from . import config
+from .crypto import ConfigError
 from . import extract
 from .extract import ExtractionError, extract_fields
 from .forms import DRUG_TEST, FormTemplate, normalize, validate
 from .storage import Database
 from .workers import DaemonPool
 
-DB_FILE = os.environ.get("DRUGTEST_DB", "drugtest.db")
 LEGACY_CSV = os.environ.get("DRUGTEST_CSV", "DrugTestingOrganizer.csv")
 ACTOR = f"desktop:{getpass.getuser()}"
 PARALLEL_READS = extract.PARALLEL
@@ -286,11 +286,13 @@ class ReviewApp:
 
 def open_store() -> tuple[Database, str | None]:
     """Open the database, importing the CSV log from earlier versions on first run."""
-    store = Database(DB_FILE, Cipher.from_env())
+    store = config.open_database()
     if store.count() == 0 and os.path.exists(LEGACY_CSV):
         imported, skipped = store.import_csv(LEGACY_CSV, ACTOR)
         message = f"Imported {imported} records from {LEGACY_CSV}"
-        return store, message + (f" ({skipped} incomplete rows skipped)." if skipped else ".")
+        message += f" ({skipped} incomplete rows skipped)." if skipped else "."
+        # The old CSV is unencrypted; it's now safely in the database
+        return store, message + f" You can now delete {LEGACY_CSV}."
     return store, None
 
 

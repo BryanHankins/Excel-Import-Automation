@@ -30,46 +30,66 @@ There are two ways to run it, sharing the same database format:
 
 ## Setup
 
-Requires Python 3.10+.
+### Windows (double-click)
 
-**1. Install the app**
+1. Install **Python 3.10 or newer** from https://www.python.org/downloads/. Tick "Add python.exe to PATH" during installation.
+2. Install **Ollama** from https://ollama.com, then in a terminal run `ollama pull qwen3-vl:8b`. This is a one-time download of several GB.
+3. Double-click **`setup.bat`**. It:
+   - installs the libraries;
+   - creates the encrypted database and its key;
+   - shows you a **recovery key** to write down;
+   - asks for your first admin username and password;
+   - checks the AI.
+4. Double-click **`start-web.bat`**. The app opens in your browser at http://127.0.0.1:8000. Close the window to stop it.
+
+Other double-click files:
+
+- **`start-desktop.bat`**: the single-user desktop app.
+- **`backup.bat`**: a backup of your records.
+
+### Mac / Linux, or by hand
 
 ```
 python -m pip install -r requirements.txt
+ollama pull qwen3-vl:8b
+python -m drugtest_import setup
+python -m drugtest_import web --open
 ```
 
-**2. Install the free AI model**
+You can also install it as a command with `pip install .`, then use `formimport setup`, `formimport web` and so on.
 
-Install Ollama from https://ollama.com (Windows, Mac or Linux). Then, in a terminal:
+### Where your data and key live
+
+- **Data** is kept in your user folder, not the program folder, so it never ends up in OneDrive or Dropbox. Cloud sync can corrupt a live database and would copy sensitive records to the cloud.
+  - Windows: `%LOCALAPPDATA%\FormImport`
+  - macOS: `~/Library/Application Support/FormImport`
+  - Linux: `~/.local/share/formimport`
+- **The encryption key** is stored in Windows Credential Manager or the macOS Keychain. Where those aren't available, it goes in a key file in the data folder that only you can read.
+- Run `python -m drugtest_import where` to see where both are.
+
+**Keep the recovery key that setup shows you somewhere safe**, such as a password manager. Every record is encrypted with it. If the computer dies, you need the key and a backup to get the records back, and nobody can recover them without the key.
+
+### Backups and moving to a new computer
 
 ```
-ollama pull qwen3-vl:8b                         # one-time download, several GB
-python -m drugtest_import.manage check-ai       # confirms everything is ready
+python -m drugtest_import backup                    # zip in the data folder's "backups" folder (or --to FOLDER)
+python -m drugtest_import set-key                   # on the new computer: paste the recovery key
+python -m drugtest_import restore BACKUP.zip        # add --force to replace existing data (it's backed up first)
 ```
 
-A computer with 16 GB of RAM is comfortable. A graphics card (NVIDIA, or an Apple Silicon Mac) makes reading much faster; on a CPU alone, expect up to a minute or more per photo. Other models work too. Try a few with the accuracy tool below and set `DRUGTEST_MODEL` to the one that reads your forms best.
+- A backup contains the encrypted database and any photos waiting for review. It does **not** contain the key.
+- It's safe to run a backup while the app is running.
+- Copy backups somewhere other than this computer.
 
-**3. Create the encryption key**
+### AI model and speed
 
-```
-python -m drugtest_import.manage gen-key        # prints a key - store it in a password manager
-```
-
-Set it before running the app:
-
-- Mac/Linux: `export DRUGTEST_KEY=<that key>`
-- Windows PowerShell: `$env:DRUGTEST_KEY = "<that key>"`
-
-**Keep `DRUGTEST_KEY` safe and backed up separately from the database.** All records are encrypted with it; without it they can't be recovered.
+- **Hardware:** 16 GB of RAM is comfortable. A graphics card (NVIDIA, or an Apple Silicon Mac) makes reading much faster. On a CPU alone, expect up to a minute or more per photo.
+- **Loading:** the first photo after starting also loads the model. After that it stays loaded for 30 minutes.
+- **Choosing a model:** other models work too. Try a few with the accuracy tool below, then set `DRUGTEST_MODEL` to the one that reads your forms best.
 
 ### Web app
 
-```
-python -m drugtest_import.manage create-user maria --role admin
-python -m drugtest_import.web                   # http://127.0.0.1:8000
-```
-
-Roles:
+Sign in with the admin account created during setup. Add more users on the **Users** page, or with `python -m drugtest_import create-user NAME --role reviewer`.
 
 | Role | Can |
 |---|---|
@@ -79,11 +99,11 @@ Roles:
 
 ### Desktop app
 
-```
-python -m drugtest_import.app
-```
+`start-desktop.bat`, or `python -m drugtest_import desktop`.
 
-Requires Tk (included with the python.org installers). Choose the form type in the toolbar before opening images. Records from the old `DrugTestingOrganizer.csv` are imported as drug tests on first run.
+- Needs Tk, which the python.org installers include.
+- Choose the form type in the toolbar before opening images.
+- Records from an old `DrugTestingOrganizer.csv` in the current folder are imported as drug tests on first run. Delete the CSV afterwards, since it isn't encrypted.
 
 ### Fixing and deleting records
 
@@ -139,9 +159,10 @@ Use `--limit 5` for a quick trial and `--model <name>` to compare models (pull e
 ### Other admin commands
 
 ```
-python -m drugtest_import.manage set-password maria
-python -m drugtest_import.manage list-forms
-python -m drugtest_import.manage import-csv old-records.csv --form drug-test
+python -m drugtest_import set-password maria
+python -m drugtest_import list-forms
+python -m drugtest_import import-csv old-records.csv --form drug-test
+python -m drugtest_import check-ai
 ```
 
 CSV headers can be the field labels (e.g. `Inspection date`) or keys (e.g. `inspection_date`). Rows that fail validation are skipped and counted.
@@ -152,14 +173,17 @@ Databases created by earlier versions (drug tests only) are upgraded automatical
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DRUGTEST_KEY` | — (required) | Encryption key from `manage gen-key` |
-| `DRUGTEST_DB` | `drugtest.db` | Database file |
+| `DRUGTEST_HOME` | per-user data folder (see above) | Where the database, key file and backups go |
+| `DRUGTEST_KEY` | stored by setup | Encryption key; overrides the stored one |
+| `DRUGTEST_DB` | `drugtest.db` in the data folder | Database file |
 | `DRUGTEST_UPLOADS` | `uploads/` next to the database | Encrypted photos awaiting review |
 | `DRUGTEST_ENGINE` | `ollama` | `ollama` (free, local) or `anthropic` (optional paid API; needs `pip install anthropic` and `ANTHROPIC_API_KEY`) |
 | `DRUGTEST_MODEL` | `qwen3-vl:8b` | Model used to read images |
 | `DRUGTEST_OLLAMA_URL` | `http://localhost:11434` | Where Ollama is running |
 | `DRUGTEST_TIMEOUT` | `900` | Seconds to wait for one photo |
 | `DRUGTEST_PARALLEL` | `1` (Ollama) | Photos read at the same time |
+| `DRUGTEST_NUM_CTX` | `8192` | Ollama context size; raise it if answers get cut off |
+| `DRUGTEST_KEEP_ALIVE` | `30m` | How long Ollama keeps the model loaded between photos |
 | `DRUGTEST_HOST` / `DRUGTEST_PORT` | `127.0.0.1` / `8000` | Web server address |
 | `DRUGTEST_INSECURE_COOKIES` | unset | Set to `1` only to test over plain HTTP on a non-localhost address |
 | `DRUGTEST_CSV` | `DrugTestingOrganizer.csv` | Old CSV log the desktop app imports on first run |

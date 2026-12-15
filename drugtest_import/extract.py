@@ -31,6 +31,11 @@ TIMEOUT = float(os.environ.get("DRUGTEST_TIMEOUT", "900"))
 # Ollama reads one photo at a time by default, so parallel requests would only queue
 PARALLEL = int(os.environ.get("DRUGTEST_PARALLEL") or (1 if ENGINE == "ollama" else 3))
 MAX_SIDE = int(os.environ.get("DRUGTEST_MAX_SIDE", "1568"))
+# Ollama's default context (2-4K tokens on many setups) can be too small for a photo plus the
+# instructions, and it truncates silently. 8K fits comfortably.
+NUM_CTX = int(os.environ.get("DRUGTEST_NUM_CTX", "8192"))
+# Keep the model in memory between photos so only the first one pays the loading time
+KEEP_ALIVE = os.environ.get("DRUGTEST_KEEP_ALIVE", "30m")
 # Phone photos are 12-108 MP. Anything bigger is a mistake or a "decompression bomb" (a tiny
 # file that expands to gigabytes); Pillow refuses images over twice this size.
 MAX_IMAGE_PIXELS = 110_000_000  # 108 MP phone photos fit
@@ -136,15 +141,26 @@ def _ollama_request(path: str, body: dict | None = None, timeout: float = TIMEOU
 
 def _read_with_ollama(image: str | BinaryIO, form: FormTemplate) -> Reading:
     _, data = encode_image(image)
-    prompt = extraction_prompt(form) + (
-        "\n\nAnswer only with JSON. Use an empty string for any field that is blank or unreadable.")
-    payload = _ollama_request("/api/chat", {
+    prompt = extraction_prompt(form, blank="leave it as an empty string") + "\n\nAnswer only with JSON."
+    body = {
         "model": MODEL,
         "stream": False,
         "format": ollama_schema(form),
-        "options": {"temperature": 0},
+        "think": False,  # "thinking" models can spend minutes reasoning on a CPU; transcription doesn't need it
+        "keep_alive": KEEP_ALIVE,
+        "options": {"temperature": 0, "num_ctx": NUM_CTX},
         "messages": [{"role": "user", "content": prompt, "images": [data]}],
-    })
+    }
+    try:
+        payload = _ollama_request("/api/chat", body)
+    except ExtractionError as e:
+        if "think" not in str(e).lower():
+            raise
+        del body["think"]  # some Ollama versions/models reject the option; ask without it
+        payload = _ollama_request("/api/chat", body)
+    if payload.get("done_reason") == "length":
+        raise ExtractionError(f"The model's answer was cut off. Set DRUGTEST_NUM_CTX higher than {NUM_CTX} "
+                              "or use a form type with fewer fields.")
     content = (payload.get("message") or {}).get("content", "")
     try:
         answer = json.loads(content)

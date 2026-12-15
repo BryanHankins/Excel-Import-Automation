@@ -17,6 +17,8 @@ class FakeOllama(BaseHTTPRequestHandler):
     error = ""
     models = ["qwen3-vl:8b"]
     requests = []
+    reject_think = False
+    done_reason = "stop"
 
     def log_message(self, *args):
         pass
@@ -37,9 +39,12 @@ class FakeOllama(BaseHTTPRequestHandler):
         FakeOllama.requests.append(request)
         if FakeOllama.status != 200:
             return self._send(FakeOllama.status, {"error": FakeOllama.error})
+        if FakeOllama.reject_think and "think" in request:
+            return self._send(400, {"error": f'"{request["model"]}" does not support thinking'})
         content = FakeOllama.answer if isinstance(FakeOllama.answer, str) else json.dumps(FakeOllama.answer)
         self._send(200, {"model": request["model"], "message": {"role": "assistant", "content": content},
-                         "prompt_eval_count": 900, "eval_count": 120, "done": True})
+                         "prompt_eval_count": 900, "eval_count": 120, "done": True,
+                         "done_reason": FakeOllama.done_reason})
 
 
 @pytest.fixture
@@ -50,6 +55,7 @@ def ollama(monkeypatch):
     monkeypatch.setattr(extract, "MODEL", "qwen3-vl:8b")
     monkeypatch.setattr(extract, "OLLAMA_URL", f"http://127.0.0.1:{server.server_port}")
     FakeOllama.status, FakeOllama.requests = 200, []
+    FakeOllama.reject_think, FakeOllama.done_reason = False, "stop"
     yield FakeOllama
     server.shutdown()
 
@@ -127,3 +133,26 @@ def test_non_json_reply_is_explained(ollama):
     with pytest.raises(extract.ExtractionError, match="Is that really Ollama"):
         extract.read_form(image(), DRUG_TEST)
     server.shutdown()
+
+
+def test_request_sets_context_size_and_turns_thinking_off(ollama):
+    ollama.answer = {"name": "Bob"}
+    extract.read_form(image(), DRUG_TEST)
+    [request] = ollama.requests
+    assert request["think"] is False and request["keep_alive"] == extract.KEEP_ALIVE
+    assert request["options"]["num_ctx"] == extract.NUM_CTX
+    assert "leave it as an empty string" in request["messages"][0]["content"]
+    assert "return null" not in request["messages"][0]["content"]
+
+
+def test_models_that_reject_the_think_option_are_retried_without_it(ollama):
+    ollama.answer, ollama.reject_think = {"name": "Bob"}, True
+    assert extract.read_form(image(), DRUG_TEST).values["name"] == "Bob"
+    first, second = ollama.requests
+    assert "think" in first and "think" not in second
+
+
+def test_cut_off_answer_is_an_error(ollama):
+    ollama.answer, ollama.done_reason = {"name": "Bo"}, "length"
+    with pytest.raises(extract.ExtractionError, match="cut off"):
+        extract.read_form(image(), DRUG_TEST)

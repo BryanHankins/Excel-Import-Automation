@@ -54,17 +54,18 @@ def load_form(key: str) -> FormTemplate:
             break
     else:
         built_in = None
-    if os.environ.get("DRUGTEST_KEY"):
-        from .crypto import Cipher
-        from .storage import Database
-        db_path = os.environ.get("DRUGTEST_DB", "drugtest.db")
-        if os.path.exists(db_path):
-            db = Database(db_path, Cipher.from_env(), os.environ.get("DRUGTEST_UPLOADS"))
-            try:
-                if form := db.get_form(key):
-                    return form  # the customer's edited version wins
-            finally:
-                db.close()
+    from . import config
+    from .crypto import ConfigError
+    try:
+        db = config.open_database()
+    except ConfigError:
+        db = None  # not set up yet: built-in form types only
+    if db:
+        try:
+            if form := db.get_form(key):
+                return form  # the customer's edited version wins
+        finally:
+            db.close()
     if built_in:
         return built_in
     raise ValueError(f"No form type {key!r}. Built in: {', '.join(f.key for f in BUILT_IN_FORMS)}")

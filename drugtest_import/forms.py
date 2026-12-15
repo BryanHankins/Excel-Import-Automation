@@ -227,7 +227,7 @@ def _describe(field: FieldDef) -> str:
     return ". ".join(parts)
 
 
-def extraction_prompt(form: FormTemplate) -> str:
+def extraction_prompt(form: FormTemplate, blank: str = "return null for it") -> str:
     lines = [f"- {f.key}: {_describe(f)}" for f in form.fields]
     about = f" ({form.description})" if form.description else ""
     return f"""This image is a handwritten or printed form: {form.name}{about}.
@@ -237,7 +237,7 @@ Transcribe these fields exactly as written:
 Labels may be abbreviated, misspelled or missing; infer which value belongs to which field from context.
 
 Rules:
-- Never guess. If a field is absent or unreadable, return null for it.
+- Never guess. If a field is absent or unreadable, {blank}.
 - List in uncertain_fields every field you are not confident you read correctly.
 - For choice fields, return the listed option the writing clearly matches; otherwise return what is written.
 - Do not correct or reformat values beyond fixing obvious letter-shape confusions."""
