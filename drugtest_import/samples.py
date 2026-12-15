@@ -25,7 +25,7 @@ from datetime import date, timedelta
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from .evaluate import IMAGE_EXTENSIONS, load_form
+from .evaluate import IMAGE_EXTENSIONS, load_form, quote
 from .forms import FieldDef, FormTemplate, validate
 
 FIRST = ["James", "Maria", "Robert", "Linda", "Michael", "Aisha", "David", "Sofia", "Daniel", "Grace", "Kevin",
@@ -160,8 +160,8 @@ body {{ font-family: Arial, sans-serif; margin: 0; }}
 <li>Fill in each form <strong>by hand</strong>, copying what the key says for that form number. Use your normal handwriting. Better still, ask a few people so there's a mix of handwriting.</li>
 <li>Photograph each filled-in form with a phone, in order (Form 01 first). Normal lighting is fine; a few slightly crooked or shadowy photos make the test more realistic.</li>
 <li>Copy the photos into the <code>{esc(os.path.basename(os.path.abspath(folder)))}</code> folder, then run<br>
-<code>python -m drugtest_import.samples rename {esc(folder)}</code><br>to name them form-01.jpg, form-02.jpg, ... in the order taken.</li>
-<li>Run <code>python -m drugtest_import.evaluate run {esc(folder)} --form {esc(form.key)}</code></li>
+<code>python -m drugtest_import.samples rename {esc(quote(folder))}</code><br>to name them form-01.jpg, form-02.jpg, ... in the order taken.</li>
+<li>Run <code>python -m drugtest_import.evaluate run {esc(quote(folder))} --form {esc(form.key)}</code></li>
 </ol><p>All names and details are made up.</p></section>
 {''.join(pages)}
 <section class="key"><h1>What to write on each form</h1><table><tr><th></th>{header}</tr>{key_rows}</table></section>
@@ -319,14 +319,14 @@ def main(argv=None) -> int:
             made = make(args.folder, form, args.count, args.synthetic, args.seed)
             print("Made:\n  " + "\n  ".join(made))
             if args.synthetic:
-                print(f"\nNow run:  python -m drugtest_import.evaluate run {args.folder} --form {form.key}")
+                print(f"\nNow run:  python -m drugtest_import.evaluate run {quote(args.folder)} --form {form.key}")
                 print("Remember: typed 'handwriting' is easier than real handwriting, so real accuracy will be lower.")
             else:
                 print(f"\nOpen print-forms.html in a browser and print it. Instructions are on the first page.")
         else:
             for old, new in rename(args.folder):
                 print(f"  {old} -> {new}")
-            print(f"\nNow run:  python -m drugtest_import.evaluate run {args.folder}")
+            print(f"\nNow run:  python -m drugtest_import.evaluate run {quote(args.folder)}")
     except (ValueError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1

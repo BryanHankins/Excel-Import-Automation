@@ -3,7 +3,6 @@ import getpass
 import os
 import queue
 import tkinter as tk
-from concurrent.futures import ThreadPoolExecutor
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageOps, ImageTk
@@ -13,6 +12,7 @@ from . import extract
 from .extract import ExtractionError, extract_fields
 from .forms import DRUG_TEST, FormTemplate, normalize, validate
 from .storage import Database
+from .workers import DaemonPool
 
 DB_FILE = os.environ.get("DRUGTEST_DB", "drugtest.db")
 LEGACY_CSV = os.environ.get("DRUGTEST_CSV", "DrugTestingOrganizer.csv")
@@ -26,7 +26,7 @@ class ReviewApp:
         self.root = root
         self.store = store
         self.root.title("Form Import")
-        self.pool = ThreadPoolExecutor(max_workers=PARALLEL_READS)
+        self.pool = DaemonPool(PARALLEL_READS)
         self.futures = []
         self.results = queue.Queue()  # worker threads -> UI thread; Tk isn't thread-safe
         self.outcomes = {}  # path -> ((values, uncertain) | None, error | None)
@@ -128,6 +128,8 @@ class ReviewApp:
             self.results.put((path, extract_fields(path, form), None))
         except (ExtractionError, OSError) as e:
             self.results.put((path, None, str(e)))
+        except Exception as e:  # anything unexpected must still reach the UI, or it waits forever
+            self.results.put((path, None, f"Unexpected error: {e}"))
 
     def _poll_results(self):
         while True:
@@ -148,12 +150,12 @@ class ReviewApp:
         if self.current:
             self.show_current()
             return
+        self.batch, self.index = [], 0  # before clear(), which re-enables the form-type picker when idle
         self.clear()
         self.status.configure(
             text=f"Batch done: {self.saved} saved, {self.skipped} skipped. {self.store.count(self.form.key)} "
                  f"{self.form.name} records total."
         )
-        self.batch, self.index = [], 0
         self.update_progress()
 
     def update_progress(self):
@@ -277,7 +279,7 @@ class ReviewApp:
         remaining = len(self.batch) - self.index
         if remaining and not messagebox.askyesno("Quit?", f"{remaining} image(s) haven't been saved. Quit anyway?"):
             return
-        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.pool.shutdown(cancel_futures=True)
         self.store.close()
         self.root.destroy()
 

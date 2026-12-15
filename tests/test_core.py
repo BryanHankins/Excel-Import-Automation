@@ -41,7 +41,7 @@ def test_normalize_canonicalises_fields():
 
 def test_validate_flags_problems():
     record = normalize(DRUG_TEST, {**GOOD, "name": "", "test_date": "soon", "result": "Negatve",
-                                   "test_type": "Sweat", "employee_id": "EMP 5"})
+                                   "test_type": "Sweat", "employee_id": "EMP_5"})
     problems = validate(DRUG_TEST, record, today=date(2025, 10, 1))
     assert set(problems) == {"name", "test_date", "result", "test_type", "employee_id"}
     assert "future" in validate(DRUG_TEST, normalize(DRUG_TEST, GOOD), today=date(2025, 9, 1))["test_date"]
@@ -372,3 +372,62 @@ def test_export_never_writes_formulas(store, tmp_path):
     assert all(c.data_type != "f" for c in cells)
     values = {c.value for c in cells}
     assert {attack, "=SUM(1,1)", "=1+cmd.png", "=cmd|' /C calc'!A0", "@SUM(1+1)"} <= values  # text kept exactly
+
+
+def test_numbers_never_use_scientific_notation():
+    form = TRAINING_SIGNOFF
+    for raw, expected in [("100", "100"), ("10", "10"), ("1,000", "1000"), ("2.50", "2.5"), ("1e3", "1000")]:
+        assert normalize(form, {"hours": raw})["hours"] == expected
+    base = {"employee_name": "A", "course": "B", "completed_on": "2025-01-02", "outcome": "Passed"}
+    for bad in ("NaN", "Infinity", "-inf"):
+        assert validate(form, normalize(form, {**base, "hours": bad}))["hours"] == "Must be a number"
+
+
+def test_ids_drop_spaces_and_spreadsheet_decimals():
+    assert normalize(DRUG_TEST, {"employee_id": "emp 005"})["employee_id"] == "EMP005"
+    assert normalize(DRUG_TEST, {"employee_id": "911911.0"})["employee_id"] == "911911"
+    assert normalize(DRUG_TEST, {"employee_id": "12.5"})["employee_id"] == "12.5"  # still flagged as invalid
+
+
+def test_legacy_csv_with_float_ids_imports_everything(store, tmp_path):
+    path = tmp_path / "old.csv"  # pandas wrote IDs as floats when any row had a blank ID
+    path.write_text("EmployeeID,Name,Department,TestDate,TestType,Result,Notes\n"
+                    "911911.0,Peter Brifon,IT,2025-09-14,Blood,Negative,Random test\n"
+                    ",John Doe,HR,2025-09-15,Urine,Negative,\n")
+    assert store.import_csv(str(path), "tester") == (2, 0)
+    assert {e["values"]["employee_id"] for e in store.entries("drug-test")} == {"911911", None}
+
+
+def test_saving_an_upload_twice_only_creates_one_record(store):
+    upload_id = store.create_upload("note.png", b"img", "drug-test", "tester")
+    values = normalize(DRUG_TEST, GOOD)
+    assert store.save_upload_as_entry(upload_id, DRUG_TEST, values, "amy") is not None
+    assert store.save_upload_as_entry(upload_id, DRUG_TEST, values, "bob") is None
+    assert store.count() == 1 and store.get_upload(upload_id) is None
+    assert store.entries("drug-test")[0]["source_file"] == "note.png"
+
+
+def test_end_sessions_and_old_databases_get_session_version(tmp_path):
+    path = str(tmp_path / "old.db")
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, "
+                 "password_hash TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, "
+                 "created_at TEXT NOT NULL, last_login TEXT)")
+    conn.execute("INSERT INTO users (username, password_hash, role, created_at) VALUES ('amy', 'x', 'admin', 'now')")
+    conn.commit()
+    conn.close()
+    db = Database(path, Cipher(KEY))
+    user = db.get_user_by_name("amy")
+    assert user["session_version"] == 0
+    db.end_sessions(user["id"])
+    db.update_user(user["id"], "t", password="another-long-password")
+    assert db.get_user(user["id"])["session_version"] == 2
+    db.close()
+
+
+def test_huge_images_are_refused_before_decoding():
+    big = io.BytesIO()
+    Image.new("1", (12000, 12000)).save(big, format="PNG")  # 144 MP in a tiny file
+    big.seek(0)
+    with pytest.raises(extract.ExtractionError, match="far larger than a phone photo"):
+        extract.encode_image(big)

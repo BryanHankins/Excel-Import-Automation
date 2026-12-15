@@ -17,11 +17,11 @@ import csv
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import extract
 from .forms import BUILT_IN_FORMS, FormTemplate, normalize
+from .workers import DaemonPool
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 SKIP = "?"
@@ -68,6 +68,26 @@ def load_form(key: str) -> FormTemplate:
     if built_in:
         return built_in
     raise ValueError(f"No form type {key!r}. Built in: {', '.join(f.key for f in BUILT_IN_FORMS)}")
+
+
+def detect_form(folder: str) -> FormTemplate:
+    """Work out the form type from labels.csv's column names, so --form can be left off."""
+    check_folder(folder)
+    path = os.path.join(folder, "labels.csv")
+    if not os.path.exists(path):
+        raise ValueError(f"No labels.csv in {os.path.abspath(folder)}. Run 'init' first, then fill it in.")
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        headers = {h.strip().lower() for h in next(csv.reader(f), []) if h.strip() and h.strip() != "file"}
+    matches = [form for form in BUILT_IN_FORMS
+               if headers and headers <= {x.lower() for f in form.fields for x in (f.key, f.label)}]
+    if len(matches) == 1:
+        return load_form(matches[0].key)  # picks up the customer's edited version if there is one
+    raise ValueError("Couldn't tell which form type labels.csv is for. Add --form, e.g. --form drug-test")
+
+
+def quote(path: str) -> str:
+    """A folder path as it must be typed in a terminal: quoted if it has spaces (common with OneDrive)."""
+    return f'"{path}"' if any(c in path for c in " &()'") else path
 
 
 def write_template(folder: str, form: FormTemplate) -> str:
@@ -162,9 +182,14 @@ def evaluate(folder: str, form: FormTemplate, workers: int | None = None, limit:
             return name, reader(os.path.join(folder, name), form), None
         except (extract.ExtractionError, OSError) as e:
             return name, None, str(e)
+        except Exception as e:  # one bad photo mustn't throw away the whole run's results
+            return name, None, f"Unexpected error: {e}"
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for done, (name, reading, error) in enumerate(pool.map(run, names), start=1):
+    pool = DaemonPool(workers, name="evaluate")
+    futures = [pool.submit(run, name) for name in names]
+    try:
+        for done, future in enumerate(futures, start=1):
+            name, reading, error = future.result()
             if progress:
                 progress(done, len(names), name, error)
             if error:
@@ -180,6 +205,8 @@ def evaluate(folder: str, form: FormTemplate, workers: int | None = None, limit:
                 got = comparable(form, key, reading.values.get(key))
                 report.results.append(FieldResult(name, key, expected, reading.values.get(key) or "",
                                                   want == got, key in reading.uncertain))
+    finally:
+        pool.shutdown()
     report.seconds = time.monotonic() - started
     return report
 
@@ -258,22 +285,24 @@ def main(argv=None) -> int:
                                      description="Measure AI reading accuracy against hand-checked labels.")
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="create FOLDER/labels.csv to fill in")
-    run = commands.add_parser("run", help="read every photo and compare with labels.csv (uses the paid API)")
-    for sub in (init, run):
-        sub.add_argument("folder")
-        sub.add_argument("--form", default="drug-test", help="form type key")
+    run = commands.add_parser("run", help="read every photo with the AI and compare with labels.csv")
+    init.add_argument("folder")
+    init.add_argument("--form", default="drug-test", help="form type key")
+    run.add_argument("folder")
+    run.add_argument("--form", help="form type key (worked out from labels.csv if left off)")
     run.add_argument("--workers", type=int, help="photos read in parallel (default: 1 for Ollama)")
     run.add_argument("--limit", type=int, help="only the first N photos")
     run.add_argument("--model", help="override the model, e.g. gemma3:12b")
     args = parser.parse_args(argv)
 
     try:
-        form = load_form(args.form)
         if args.command == "init":
+            form = load_form(args.form)
             path = write_template(args.folder, form)
             print(f"Wrote {path}. Fill in what each form actually says, then run:\n"
-                  f"  python -m drugtest_import.evaluate run {args.folder} --form {form.key}")
+                  f"  python -m drugtest_import.evaluate run {quote(args.folder)}")
             return 0
+        form = load_form(args.form) if args.form else detect_form(args.folder)
         if args.model:
             extract.MODEL = args.model
         print(f"Reading with {extract.ENGINE} model {extract.MODEL}", file=sys.stderr)
