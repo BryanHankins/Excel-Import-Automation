@@ -2,6 +2,7 @@
 {% block head %}{% if reading %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
 {% block title %}Review{% endblock %}
 {% block content %}
+{% if request.query_params.get('busy') %}<p class="alert">The remaining photos are open with other reviewers right now. Pick one below if you want to take it over.</p>{% endif %}
 <h1>Upload photos</h1>
 <form method="post" action="/uploads" enctype="multipart/form-data" class="card">
   <input type="hidden" name="csrf" value="{{ csrf }}">

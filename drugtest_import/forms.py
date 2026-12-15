@@ -132,13 +132,23 @@ def _normalize_value(field: FieldDef, value: str) -> str:
     if field.type == "choice":
         return next((c for c in field.choices if c.lower() == value.lower()), value)
     if field.type == "id":
-        return value.upper()
+        value = value.replace(" ", "").upper()
+        # Spreadsheets saved by older versions store numeric IDs as floats ("911911.0")
+        return value[:-2] if re.fullmatch(r"\d+\.0", value) else value
     if field.type == "number":
-        try:
-            return str(Decimal(value.replace(",", "")).normalize())
-        except InvalidOperation:
-            return value
+        number = _parse_number(value)
+        # format(..., "f") avoids scientific notation: Decimal("100").normalize() would print "1E+2"
+        return format(number.normalize(), "f") if number is not None else value
     return value
+
+
+def _parse_number(value: str) -> Optional[Decimal]:
+    """A finite number, ignoring thousands separators; None if it isn't one."""
+    try:
+        number = Decimal(value.replace(",", ""))
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
 
 
 def normalize(form: FormTemplate, values: dict) -> dict:
@@ -178,11 +188,8 @@ def validate(form: FormTemplate, record: dict, today: Optional[date] = None) -> 
             problems[field.key] = f"Must be one of: {', '.join(field.choices)}"
         elif field.type == "id" and not re.fullmatch(r"[A-Z0-9-]+", value):
             problems[field.key] = "Letters, digits and dashes only"
-        elif field.type == "number":
-            try:
-                Decimal(value)
-            except InvalidOperation:
-                problems[field.key] = "Must be a number"
+        elif field.type == "number" and _parse_number(value) is None:
+            problems[field.key] = "Must be a number"
     return problems
 
 

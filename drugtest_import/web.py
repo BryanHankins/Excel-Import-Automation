@@ -8,17 +8,19 @@ import os
 import secrets
 import tempfile
 import time
+import unicodedata
+import urllib.parse
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date
 
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
+from starlette.formparsers import MultiPartParser
 from starlette.middleware.sessions import SessionMiddleware
 
 from .crypto import Cipher, hash_password, verify_password
@@ -26,6 +28,7 @@ from . import extract
 from .extract import ExtractionError, extract_fields
 from .forms import FIELD_TYPES, FieldDef, FormTemplate, make_key, normalize, validate
 from .storage import ROLES, Database, FormInUse
+from .workers import DaemonPool
 
 log = logging.getLogger(__name__)
 HERE = os.path.dirname(__file__)
@@ -35,9 +38,17 @@ SESSION_MAX_AGE = 8 * 3600
 IDLE_TIMEOUT = 30 * 60
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MAX_FILES_PER_UPLOAD = 50
-LOGIN_ATTEMPTS = 5
+MAX_REQUEST_BYTES = 200 * 1024 * 1024  # whole upload request; also cap it at the reverse proxy
+LOGIN_ATTEMPTS = 5  # wrong passwords for one account from one address before it's paused there
+LOGIN_ATTEMPTS_PER_ADDRESS = 20  # wrong passwords from one address, any accounts
 LOGIN_WINDOW = 15 * 60
-IMAGE_TYPES = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
+REVIEW_CLAIM_SECONDS = 10 * 60  # how long an opened photo is held for the reviewer who opened it
+# MPO is how many phones save JPEGs (a normal JPEG with extra preview images)
+IMAGE_TYPES = {"JPEG": "image/jpeg", "MPO": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
+
+# Keep uploaded photos in memory while parsing instead of spooling them to an unencrypted
+# temp file (Starlette's default spills parts over 1 MB to disk).
+MultiPartParser.spool_max_size = MAX_UPLOAD_BYTES + 1024 * 1024
 # Compared against when a username doesn't exist, so response time doesn't reveal valid usernames
 DUMMY_HASH = hash_password("timing-equaliser")
 
@@ -70,21 +81,39 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
         db = Database(db_path, Cipher.from_env(), os.environ.get("DRUGTEST_UPLOADS"))
     secure_cookies = os.environ.get("DRUGTEST_INSECURE_COOKIES") != "1"
 
-    pool = ThreadPoolExecutor(max_workers=workers or extract.PARALLEL)
+    pool = DaemonPool(workers or extract.PARALLEL)
 
     @asynccontextmanager
     async def lifespan(app):
         yield
-        pool.shutdown(wait=False, cancel_futures=True)
+        pool.shutdown(cancel_futures=True)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    # Registered before SessionMiddleware so it runs inside it and can see the session. It rejects
+    # anonymous or oversized uploads before the body is read, rather than after parsing it.
+    @app.middleware("http")
+    async def guard_uploads(request: Request, call_next):
+        if request.method == "POST" and request.url.path == "/uploads":
+            if not request.session.get("user_id"):
+                return RedirectResponse("/login", status_code=303)
+            length = request.headers.get("content-length", "")
+            if not length.isdigit():
+                return PlainTextResponse("Uploads must say how large they are.", status_code=411)
+            if int(length) > MAX_REQUEST_BYTES:
+                return PlainTextResponse(f"Upload too large: send at most {MAX_REQUEST_BYTES // (1024 * 1024)} MB "
+                                         "at a time.", status_code=413)
+        return await call_next(request)
+
     app.add_middleware(
         SessionMiddleware, secret_key=db.cipher.session_secret, session_cookie="drugtest_session",
         max_age=SESSION_MAX_AGE, same_site="strict", https_only=secure_cookies,
     )
     app.mount("/static", StaticFiles(directory=os.path.join(HERE, "static")), name="static")
     templates = Jinja2Templates(directory=os.path.join(HERE, "templates"))
-    failed_logins: dict[str, list[float]] = defaultdict(list)
+    failed_logins: dict[tuple, list[float]] = defaultdict(list)  # (username, address) or (address,)
+    lockouts_logged: dict[tuple, float] = {}
+    opened_uploads: dict[str, tuple[str, float]] = {}  # upload id -> (username, when opened)
     app.state.db, app.state.pool = db, pool
 
     @app.middleware("http")
@@ -128,11 +157,15 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
         return templates.TemplateResponse(request, template, context, status_code=status_code)
 
     def current_user(request: Request) -> dict:
-        user_id = request.session.get("user_id")
-        last_seen = request.session.get("last_seen", 0)
+        session = request.session
+        user_id = session.get("user_id")
         user = db.get_user(user_id) if user_id else None
-        if not user or not user["active"] or time.time() - last_seen > IDLE_TIMEOUT:
-            request.session.clear()
+        now = time.time()
+        if (not user or not user["active"]
+                or session.get("sv") != user["session_version"]  # signed out, or password/role changed
+                or now - session.get("last_seen", 0) > IDLE_TIMEOUT
+                or now - session.get("login_at", 0) > SESSION_MAX_AGE):  # cookie refreshes don't extend this
+            session.clear()
             raise Redirect("/login")
         request.session["last_seen"] = int(time.time())
         request.state.user = user
@@ -179,26 +212,49 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
     def login_page(request: Request):
         return render(request, "login.html", {"no_users": db.user_count() == 0})
 
+    def recent_failures(key: tuple) -> list[float]:
+        cutoff = time.time() - LOGIN_WINDOW
+        failed_logins[key] = [t for t in failed_logins[key] if t > cutoff]
+        return failed_logins[key]
+
+    def forget_old_failures() -> None:
+        """Keep the in-memory counters from growing without limit when many usernames are tried."""
+        if len(failed_logins) > 10_000:
+            cutoff = time.time() - LOGIN_WINDOW
+            for key in [k for k, times in failed_logins.items() if not times or times[-1] < cutoff]:
+                del failed_logins[key]
+            for key in [k for k, t in lockouts_logged.items() if t < cutoff]:
+                del lockouts_logged[key]
+
     @app.post("/login")
     async def login(request: Request, username: str = Form(""), password: str = Form("")):
         await check_csrf(request)
-        key = username.strip().lower()
-        recent = [t for t in failed_logins[key] if time.time() - t < LOGIN_WINDOW]
-        failed_logins[key] = recent
-        if len(recent) >= LOGIN_ATTEMPTS:
-            db.log(username or "-", "login.locked")
+        address = request.client.host if request.client else "-"
+        account_key, address_key = (username.strip().lower(), address), (address,)
+        # Pausing per account *and address* means a stranger guessing passwords can't lock the
+        # real user out from their own computer; the per-address limit stops password spraying.
+        if (len(recent_failures(account_key)) >= LOGIN_ATTEMPTS
+                or len(recent_failures(address_key)) >= LOGIN_ATTEMPTS_PER_ADDRESS):
+            lock_key = account_key if len(failed_logins[account_key]) >= LOGIN_ATTEMPTS else address_key
+            if time.time() - lockouts_logged.get(lock_key, 0) > LOGIN_WINDOW:  # log once per window
+                lockouts_logged[lock_key] = time.time()
+                db.log(f"address {address}", "login.locked")
             return render(request, "login.html", {"error": "Too many failed attempts. Try again in 15 minutes."},
                           status_code=429)
         user = db.get_user_by_name(username) if username.strip() else None
         valid = verify_password(password, user["password_hash"] if user else DUMMY_HASH)
         if not (user and valid and user["active"]):
-            failed_logins[key].append(time.time())
-            db.log(username or "-", "login.failed")
+            forget_old_failures()
+            failed_logins[account_key].append(time.time())
+            failed_logins[address_key].append(time.time())
+            # Don't store what was typed for unknown accounts: it's sometimes a password
+            db.log(user["username"] if user else "(unknown user)", "login.failed", detail=f"from {address}")
             return render(request, "login.html", {"error": "Wrong username or password."}, status_code=401)
-        failed_logins.pop(key, None)
+        failed_logins.pop(account_key, None)
         request.session.clear()  # new session id contents on login
-        request.session.update({"user_id": user["id"], "last_seen": int(time.time()),
-                                "csrf": secrets.token_urlsafe(32)})
+        now = int(time.time())
+        request.session.update({"user_id": user["id"], "sv": user["session_version"], "login_at": now,
+                                "last_seen": now, "csrf": secrets.token_urlsafe(32)})
         db.record_login(user["id"])
         db.log(user["username"], "login")
         return RedirectResponse("/", status_code=303)
@@ -207,6 +263,7 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
     async def logout(request: Request, user: dict = Depends(current_user)):
         await check_csrf(request)
         db.log(user["username"], "logout")
+        db.end_sessions(user["id"])  # the cookie can't be revoked on its own, so retire its version
         request.session.clear()
         return RedirectResponse("/login", status_code=303)
 
@@ -256,12 +313,20 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
             }, status_code=400 if not accepted else 200)
         return RedirectResponse("/review/next", status_code=303)
 
+    def opened_by_other(upload_id: str, username: str) -> str | None:
+        """Who else has this photo open right now, if anyone."""
+        holder = opened_uploads.get(upload_id)
+        if holder and holder[0] != username and time.time() - holder[1] < REVIEW_CLAIM_SECONDS:
+            return holder[0]
+        return None
+
     @app.get("/review/next")
     def review_next(user: dict = Depends(reviewer)):
         uploads = db.pending_uploads()
-        if not uploads:
-            return RedirectResponse("/review", status_code=303)
-        return RedirectResponse(f"/review/{uploads[0]['id']}", status_code=303)
+        free = [u for u in uploads if not opened_by_other(u["id"], user["username"])]
+        if not free:
+            return RedirectResponse("/review" + ("?busy=1" if uploads else ""), status_code=303)
+        return RedirectResponse(f"/review/{free[0]['id']}", status_code=303)
 
     def get_upload_or_404(upload_id: str) -> dict:
         try:
@@ -284,7 +349,14 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
     @app.get("/review/{upload_id}", response_class=HTMLResponse)
     def review(request: Request, upload_id: str, user: dict = Depends(reviewer)):
         upload = get_upload_or_404(upload_id)
-        return render(request, "review.html", review_context(upload, get_form_or_400(upload["form_key"])))
+        other = opened_by_other(upload_id, user["username"])
+        if not other:
+            already_open = opened_uploads.get(upload_id, ("",))[0] == user["username"]
+            opened_uploads[upload_id] = (user["username"], time.time())
+            if not already_open:  # the page refreshes itself while reading; log the first look only
+                db.log(user["username"], "upload.view", upload_id)
+        return render(request, "review.html", review_context(upload, get_form_or_400(upload["form_key"]),
+                                                             also_open_by=other))
 
     @app.get("/uploads/{upload_id}/image")
     def upload_image(upload_id: str, user: dict = Depends(reviewer)):
@@ -302,6 +374,7 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
         upload = get_upload_or_404(upload_id)
         if submitted.get("action") == "skip":
             db.delete_upload(upload_id)
+            opened_uploads.pop(upload_id, None)
             db.log(user["username"], "upload.skip", upload_id)
             return RedirectResponse("/review/next", status_code=303)
 
@@ -319,8 +392,13 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
         duplicate = db.find_duplicate(form, values)
         if duplicate and not submitted.get("confirm_duplicate"):
             return render(request, "review.html", {**context, "duplicate": duplicate}, status_code=409)
-        db.add_entry(form, values, user["username"], source_file=upload["filename"])
-        db.delete_upload(upload_id)
+        opened_uploads.pop(upload_id, None)
+        if db.save_upload_as_entry(upload_id, form, values, user["username"]) is None:
+            return render(request, "message.html", {
+                "title": "Already done", "link": "/review/next", "link_text": "Next photo",
+                "message": "Another reviewer saved or skipped this photo while you had it open, so your copy "
+                           "wasn't saved. Check the record on the Records page if you made corrections."},
+                status_code=409)
         return RedirectResponse("/review/next", status_code=303)
 
     # --- records ----------------------------------------------------------
@@ -343,7 +421,9 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
         return entries
 
     def filter_summary(form, q, flag, start, end) -> str:
-        parts = [f"{k}={v}" for k, v in (("q", q), ("flag", flag), ("from", start), ("to", end)) if v]
+        """For the audit log. The search text is left out: it's usually a person's name, and the log isn't encrypted."""
+        parts = (["search"] if q.strip() else []) + [f"{k}={v}" for k, v in
+                                                     (("flag", flag), ("from", start), ("to", end)) if v]
         return "; ".join([form.key] + parts)
 
     def records_form(form_key: str) -> FormTemplate:
@@ -374,9 +454,8 @@ def create_app(db: Database | None = None, extractor=extract_fields, workers: in
             with open(path, "rb") as f:
                 data = f.read()
         db.log(user["username"], "records.export", detail=f"{len(rows)} rows; {filter_summary(selected, q, flag, start, end)}")
-        filename = f"{selected.name.replace(' ', '')}-{date.today()}.xlsx"
         return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+                        headers={"Content-Disposition": attachment(f"{selected.name.replace(' ', '')}-{date.today()}.xlsx")})
 
     # --- a single record --------------------------------------------------------
 
@@ -607,13 +686,23 @@ def friendly(error: ValidationError) -> str:
     return "; ".join(dict.fromkeys(messages))
 
 
+def attachment(filename: str) -> str:
+    """Content-Disposition for a download. Headers must be Latin-1, so non-ASCII names (an em dash,
+    accented letters) go in the RFC 5987 filename* form with a plain ASCII fallback."""
+    ascii_name = unicodedata.normalize("NFKD", filename).encode("ascii", "ignore").decode() or "export.xlsx"
+    ascii_name = ascii_name.replace('"', "").replace("\\", "")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{urllib.parse.quote(filename)}"
+
+
 def image_format(data: bytes) -> str | None:
-    """Return the image format if `data` is an allowed, readable image."""
+    """Return the image format if `data` is an allowed, readable image of a sensible size."""
     try:
         with Image.open(io.BytesIO(data)) as img:
+            if img.width * img.height > extract.MAX_IMAGE_PIXELS:
+                return None  # a few KB can describe a huge image that takes gigabytes to decode
             img.verify()
             return img.format if img.format in IMAGE_TYPES else None
-    except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         return None
 
 

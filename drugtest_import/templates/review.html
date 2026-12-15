@@ -7,6 +7,9 @@
   <div class="photo"><img src="/uploads/{{ upload.id }}/image" alt="Uploaded form {{ upload.filename }}"></div>
   <form method="post" action="/review/{{ upload.id }}" class="card">
     <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if also_open_by %}
+      <p class="alert error">{{ also_open_by }} opened this photo in the last few minutes. If you both save it, only the first save counts.</p>
+    {% endif %}
     {% if upload.status == 'reading' %}
       <p class="alert">Reading the form… this page refreshes automatically.</p>
     {% elif upload.status == 'failed' %}

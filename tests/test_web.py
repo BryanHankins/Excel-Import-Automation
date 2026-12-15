@@ -298,3 +298,133 @@ def test_view_edit_and_delete_record(app, db):
     actions = [(e["action"], e["detail"]) for e in db.audit_entries()]
     assert ("entry.delete", "reason: Entered twice") in actions and ("entry.update", "changed: Result") in actions
     assert any(a == "entry.view" for a, _ in actions)
+
+
+def mpo() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (60, 40), "yellow").save(buffer, format="MPO", save_all=True,
+                                              append_images=[Image.new("RGB", (30, 20))])
+    return buffer.getvalue()
+
+
+def test_phone_mpo_photos_accepted_and_huge_images_refused(app, db):
+    client = login(app, "reviewer")
+    token = csrf(client, "/review")
+    big = io.BytesIO()
+    Image.new("1", (15000, 15000)).save(big, format="PNG")  # 225 MP: used to crash with a 500
+    response = client.post("/uploads", data={"csrf": token, "form_key": "drug-test"},
+                           files=[("files", ("phone.jpg", mpo(), "image/jpeg")),
+                                  ("files", ("bomb.png", big.getvalue(), "image/png"))])
+    assert response.status_code == 200 and "bomb.png" in response.text and "phone.jpg" not in response.text
+    wait_until_read(db)
+    [upload] = db.pending_uploads()
+    assert client.get(f"/uploads/{upload['id']}/image").headers["content-type"] == "image/jpeg"
+
+
+def test_export_with_non_latin_form_name(app, db):
+    from drugtest_import.forms import DRUG_TEST
+    db.save_form(DRUG_TEST.model_copy(update={"name": "Prüfung – Тест"}), "admin")
+    response = login(app, "reviewer").get("/records/export.xlsx?form=drug-test")
+    assert response.status_code == 200
+    disposition = response.headers["content-disposition"]
+    assert 'filename="Prufung' in disposition and "filename*=UTF-8''Pr%C3%BCfung" in disposition
+
+
+def test_logout_and_password_reset_end_old_sessions(app, db):
+    client = login(app, "viewer")
+    stolen = dict(client.cookies)
+    client.post("/logout", data={"csrf": csrf(client, "/records")})
+    thief = TestClient(app, cookies=stolen)
+    assert thief.get("/records", follow_redirects=False).headers["location"] == "/login"
+
+    client = login(app, "viewer")
+    stolen = dict(client.cookies)
+    db.update_user(db.get_user_by_name("viewer")["id"], "admin", password="a-brand-new-password")
+    assert TestClient(app, cookies=stolen).get("/records", follow_redirects=False).status_code == 303
+
+
+def test_sessions_have_an_absolute_limit(app, monkeypatch):
+    """Each visit refreshes the cookie, so an active user must still be signed out after 8 hours."""
+    client = login(app, "viewer")
+    real_time, offset = time.time, [0]
+    monkeypatch.setattr(web.time, "time", lambda: real_time() + offset[0])
+    visits = [m * 60 for m in range(20, 8 * 60, 20)] + [web.SESSION_MAX_AGE - 120]
+    for seconds in visits:  # busy all day: a visit at least every 20 minutes, never idle
+        offset[0] = seconds
+        assert client.get("/records", follow_redirects=False).status_code == 200, seconds
+    offset[0] = web.SESSION_MAX_AGE + 60  # 3 minutes after the last visit
+    assert client.get("/records", follow_redirects=False).headers["location"] == "/login"
+
+
+def failed_login(app, username, address, password="nope"):
+    client = TestClient(app, client=(address, 50000))
+    return client.post("/login", data={"username": username, "password": password,
+                                       "csrf": csrf(client, "/login")}, follow_redirects=False)
+
+
+def test_strangers_cannot_lock_the_real_user_out(app, db):
+    for _ in range(web.LOGIN_ATTEMPTS):
+        assert failed_login(app, "admin", "6.6.6.6").status_code == 401
+    assert failed_login(app, "admin", "6.6.6.6", PASSWORD).status_code == 429  # attacker is paused
+    assert failed_login(app, "admin", "10.0.0.5", PASSWORD).status_code == 303  # real user still gets in
+    locked = [e for e in db.audit_entries() if e["action"] == "login.locked"]
+    assert len(locked) == 1  # logged once, not on every attempt
+
+
+def test_password_spraying_is_limited_per_address(app, db):
+    for i in range(web.LOGIN_ATTEMPTS_PER_ADDRESS):
+        failed_login(app, f"user{i}", "7.7.7.7")
+    assert failed_login(app, "viewer", "7.7.7.7", PASSWORD).status_code == 429
+    failed = [e for e in db.audit_entries() if e["action"] == "login.failed"]
+    assert {e["actor"] for e in failed} == {"(unknown user)"}  # typed usernames aren't stored
+
+
+def test_audit_log_does_not_store_search_text(app, db):
+    login(app, "viewer").get("/records?form=drug-test&q=Bob%20Wilson&flag=Positive")
+    view = next(e for e in db.audit_entries() if e["action"] == "records.view")
+    assert view["detail"] == "drug-test; search; flag=Positive"
+
+
+def test_uploads_are_checked_before_the_body_is_read(app, monkeypatch):
+    anonymous = TestClient(app)
+    response = anonymous.post("/uploads", files=[("files", ("a.png", png(), "image/png"))], follow_redirects=False)
+    assert response.status_code == 303 and response.headers["location"] == "/login"
+    client = login(app, "reviewer")
+    monkeypatch.setattr(web, "MAX_REQUEST_BYTES", 100)
+    response = client.post("/uploads", data={"csrf": csrf(client, "/review"), "form_key": "drug-test"},
+                           files=[("files", ("a.png", png(), "image/png"))])
+    assert response.status_code == 413
+
+
+def test_two_reviewers_get_different_photos_and_cannot_double_save(app, db):
+    amy, ben = login(app, "reviewer"), login(app, "admin")
+    token = csrf(amy, "/review")
+    amy.post("/uploads", data={"csrf": token, "form_key": "drug-test"},
+             files=[("files", ("1.png", png(), "image/png")), ("files", ("2.png", png("blue"), "image/png"))])
+    wait_until_read(db)
+    first, second = db.pending_uploads()
+    assert amy.get("/review/next", follow_redirects=False).headers["location"] == f"/review/{first['id']}"
+    amy.get(f"/review/{first['id']}")
+    assert ben.get("/review/next", follow_redirects=False).headers["location"] == f"/review/{second['id']}"
+    assert "opened this photo" in ben.get(f"/review/{first['id']}").text  # warned if they open it anyway
+    amy.get(f"/review/{first['id']}")  # refreshes don't flood the audit log
+    assert sum(e["action"] == "upload.view" and e["actor"] == "reviewer" for e in db.audit_entries()) == 1
+
+    form = {"action": "save", "confirm_uncertain": "1", "field_name": "Bob Wilson", "field_test_date": "2025-09-18",
+            "field_test_type": "Urine", "field_result": "Negative"}
+    assert amy.post(f"/review/{first['id']}", data={**form, "csrf": token}, follow_redirects=False).status_code == 303
+    ben.post(f"/review/{first['id']}", data={**form, "csrf": csrf(ben, "/review")})  # photo already gone
+    assert db.count() == 1
+
+
+def test_save_lost_race_explains_instead_of_duplicating(app, db, monkeypatch):
+    client = login(app, "reviewer")
+    token = csrf(client, "/review")
+    client.post("/uploads", data={"csrf": token, "form_key": "drug-test"}, files=[("files", ("1.png", png(), "image/png"))])
+    wait_until_read(db)
+    [upload] = db.pending_uploads()
+    monkeypatch.setattr(db, "save_upload_as_entry", lambda *a, **k: None)  # someone else saved it a moment ago
+    response = client.post(f"/review/{upload['id']}", data={
+        "csrf": token, "action": "save", "confirm_uncertain": "1", "field_name": "Bob Wilson",
+        "field_test_date": "2025-09-18", "field_test_type": "Urine", "field_result": "Negative"})
+    assert response.status_code == 409 and "Another reviewer saved or skipped this photo" in response.text

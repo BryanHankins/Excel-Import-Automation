@@ -111,3 +111,19 @@ def test_unknown_engine(monkeypatch):
     monkeypatch.setattr(extract, "ENGINE", "magic")
     with pytest.raises(extract.ExtractionError, match="Unknown DRUGTEST_ENGINE"):
         extract.read_form(image(), DRUG_TEST)
+
+
+def test_non_json_reply_is_explained(ollama):
+    class NotOllama(FakeOllama):
+        def do_POST(self):
+            body = b"<html>router login</html>"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    server = HTTPServer(("127.0.0.1", 0), NotOllama)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    extract.OLLAMA_URL = f"http://127.0.0.1:{server.server_port}"
+    with pytest.raises(extract.ExtractionError, match="Is that really Ollama"):
+        extract.read_form(image(), DRUG_TEST)
+    server.shutdown()

@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
-    last_login TEXT
+    last_login TEXT,
+    session_version INTEGER NOT NULL DEFAULT 0  -- bumped to sign the user out everywhere
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -132,6 +133,8 @@ class Database:
                 self._write_form(form, "system")
         if legacy_records or legacy_uploads:
             self._migrate_v1(legacy_records, legacy_uploads)
+        if "session_version" not in self._columns("users"):
+            self._execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0")
 
     def _columns(self, table: str) -> list[str]:
         return [row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")]
@@ -271,6 +274,28 @@ class Database:
             values = json.loads(self.cipher.decrypt(row["data"]))
             self.conn.execute("UPDATE entries SET duplicate_index = ? WHERE id = ?",
                               (self._duplicate_index(form, values), row["id"]))
+
+    def save_upload_as_entry(self, upload_id: str, form: FormTemplate, values: dict, actor: str) -> int | None:
+        """Turn a reviewed upload into an entry, atomically.
+
+        Returns the new entry id, or None if the upload was already saved or
+        skipped by someone else, so two reviewers can't both save one photo.
+        """
+        values = {key: values.get(key) for key in form.keys}
+        with self._lock, self.conn:
+            row = self.conn.execute("SELECT filename FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+            if not row or not self.conn.execute("DELETE FROM uploads WHERE id = ?", (upload_id,)).rowcount:
+                return None
+            entry_id = self._insert_entry(form, values, actor, row["filename"], now())
+            self.conn.execute(
+                "INSERT INTO audit_log (at, actor, action, target) VALUES (?, ?, 'entry.create', ?)",
+                (now(), actor, f"{form.key}/{entry_id}"),
+            )
+        try:
+            os.unlink(self._upload_path(upload_id))
+        except FileNotFoundError:
+            pass
+        return entry_id
 
     def add_entry(self, form: FormTemplate, values: dict, actor: str, source_file: str | None = None) -> int:
         """Insert validated values. Only the file's base name is kept, not its full path."""
@@ -498,6 +523,12 @@ class Database:
                 raise ValueError("Password must be at least 12 characters")
             self._execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), user_id))
             self.log(actor, "user.password", user["username"])
+        if role is not None or active is False or password is not None:
+            self.end_sessions(user_id)
+
+    def end_sessions(self, user_id: int) -> None:
+        """Invalidate every signed-in browser of this user (sessions carry the version they were issued with)."""
+        self._execute("UPDATE users SET session_version = session_version + 1 WHERE id = ?", (user_id,))
 
     def active_admin_count(self) -> int:
         return self._fetchone("SELECT count(*) FROM users WHERE role = 'admin' AND active = 1")[0]
@@ -535,6 +566,13 @@ class Database:
                 row.append(value)
             ws.append(row + [entry["source_file"], entry["entered_at"], entry["entered_by"]])
 
+        # openpyxl turns any text starting with "=" into a live formula. Values come from photos and
+        # admin-defined labels, so a form reading =HYPERLINK(...) could run when the export is opened.
+        # Store every such cell as plain text instead.
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
         for cell in ws[1]:
             cell.font = Font(bold=True)
         widths = [COLUMN_WIDTH[f.type] for f in form.fields] + [24, 20, 14]

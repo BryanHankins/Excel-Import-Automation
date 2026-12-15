@@ -31,6 +31,10 @@ TIMEOUT = float(os.environ.get("DRUGTEST_TIMEOUT", "900"))
 # Ollama reads one photo at a time by default, so parallel requests would only queue
 PARALLEL = int(os.environ.get("DRUGTEST_PARALLEL") or (1 if ENGINE == "ollama" else 3))
 MAX_SIDE = int(os.environ.get("DRUGTEST_MAX_SIDE", "1568"))
+# Phone photos are 12-108 MP. Anything bigger is a mistake or a "decompression bomb" (a tiny
+# file that expands to gigabytes); Pillow refuses images over twice this size.
+MAX_IMAGE_PIXELS = 110_000_000  # 108 MP phone photos fit
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
 class ExtractionError(Exception):
@@ -53,7 +57,14 @@ def encode_image(image: str | BinaryIO) -> tuple[str, str]:
     `image` is a file path or a binary file object. Works in memory so no temp
     files with sensitive content are left on disk.
     """
-    with Image.open(image) as img:
+    try:
+        img = Image.open(image)
+    except Image.DecompressionBombError as e:
+        raise ExtractionError("This image is far larger than a phone photo, so it wasn't read.") from e
+    with img:
+        if img.width * img.height > MAX_IMAGE_PIXELS:
+            raise ExtractionError("This image is far larger than a phone photo, so it wasn't read.")
+        img.draft("RGB", (MAX_SIDE, MAX_SIDE))  # JPEGs: decode at reduced size, using far less memory
         img = ImageOps.exif_transpose(img).convert("RGB")
         img.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
         buffer = io.BytesIO()
@@ -103,6 +114,8 @@ def _ollama_request(path: str, body: dict | None = None, timeout: float = TIMEOU
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
+    except ValueError as e:  # not JSON: something other than Ollama is answering on that address
+        raise ExtractionError(f"Got an unexpected reply from {OLLAMA_URL}. Is that really Ollama?") from e
     except urllib.error.HTTPError as e:
         try:
             message = json.load(e).get("error", "")
