@@ -239,12 +239,17 @@ def summary(report: Report) -> str:
     return "\n".join(lines)
 
 
+def csv_safe(value: str) -> str:
+    """Stop Excel treating text read from a photo as a formula when the CSV is opened."""
+    return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+
 def write_results(report: Report, path: str) -> None:
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["file", "field", "expected", "read", "correct", "flagged"])
         for r in report.results:
-            writer.writerow([r.file, report.form.field(r.key).label, r.expected, r.got,
+            writer.writerow([csv_safe(r.file), report.form.field(r.key).label, csv_safe(r.expected), csv_safe(r.got),
                              "yes" if r.correct else "NO", "yes" if r.flagged else ""])
 
 

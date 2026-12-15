@@ -535,6 +535,13 @@ class Database:
                 row.append(value)
             ws.append(row + [entry["source_file"], entry["entered_at"], entry["entered_by"]])
 
+        # openpyxl turns any text starting with "=" into a live formula. Values come from photos and
+        # admin-defined labels, so a form reading =HYPERLINK(...) could run when the export is opened.
+        # Store every such cell as plain text instead.
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
         for cell in ws[1]:
             cell.font = Font(bold=True)
         widths = [COLUMN_WIDTH[f.type] for f in form.fields] + [24, 20, 14]

@@ -104,3 +104,16 @@ def test_missing_folder_and_labels_explained(tmp_path):
         evaluate.write_template(str(tmp_path / "photos"), DRUG_TEST)
     with pytest.raises(ValueError, match="Run 'init' first"):
         evaluate.evaluate(str(tmp_path), DRUG_TEST, reader=fake_reader)
+
+
+def test_results_csv_neutralises_formulas(folder, monkeypatch):
+    def reader(path, form):
+        values = {k: None for k in form.keys} | {"name": "=HYPERLINK(\"http://evil\")", "result": "Negative"}
+        return Reading(values, [], model="m")
+    label(folder, [["a.jpg", "?", "-Bob", "?", "?", "?", "Negative", "?"]])
+    report = evaluate.evaluate(str(folder), DRUG_TEST, reader=reader)
+    out = folder / "results.csv"
+    evaluate.write_results(report, str(out))
+    rows = {r["field"]: r for r in csv.DictReader(open(out))}
+    assert rows["Name"]["read"] == "'=HYPERLINK(\"http://evil\")" and rows["Name"]["expected"] == "'-Bob"
+    assert rows["Result"]["read"] == "Negative"
